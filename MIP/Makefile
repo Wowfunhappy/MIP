@@ -111,13 +111,7 @@ pkg: all package/Distribution.in package/scripts/postinstall
 		--package-path build/component build/MIP.pkg
 
 uninstall:
-	-sudo launchctl unload /Library/LaunchDaemons/local.lsdinjector.plist
-	-sudo rm -f /Library/LaunchDaemons/local.lsdinjector.plist
-	-sudo rm -rf $(MIP_ROOT)
-	-sudo rm -rf /usr/local/include/mip
-	-sudo rm -f /usr/local/bin/inject
-	-sudo pkgutil --forget $(PKG_ID)
-	@echo "Uninstalled. launchservicesd keeps the injector until it restarts (log out, or reboot)."
+	../uninstall-MIP.sh
 
 clean:
 	rm -rf build
