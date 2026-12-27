@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <syslog.h>
 #include <mach-o/loader.h>
 #include <mach-o/fat.h>
 #include <mach-o/nlist.h>
@@ -491,19 +492,6 @@ bool task_has_image(mach_port_t task, const char *path)
     return false;
 }
 
-/* Mavericks port: whether a suspended thread is blocked in mach_msg_trap, as
-   an application's main thread is while idle in its run loop, so that a call
-   injected there runs where no lock of the application's is held. (In a
-   blocked trap the saved rax/eax still holds the trap number.) */
-bool thread_is_in_mach_msg(mach_port_t thread)
-{
-    x86_thread_state_t state;
-    mach_msg_type_number_t count = x86_THREAD_STATE_COUNT;
-    if (thread_get_state(thread, x86_THREAD_STATE, (thread_state_t)&state, &count)) return false;
-    if (state.tsh.flavor == x86_THREAD_STATE64) return state.uts.ts64.__rax == 0x100001f;  /* SYSCALL_CLASS_MACH | 31 */
-    return state.uts.ts32.__eax == (uint32_t)-31;                                            /* i386 mach traps: -number */
-}
-
 /* Mavericks port: setuid/setgid processes (P_SUGID: what issetugid() reports
    in the process itself) are left alone, as dyld leaves them alone with
    DYLD_INSERT_LIBRARIES. Bundles have no business running with privileges the
@@ -552,13 +540,15 @@ bool process_is_off_limits(pid_t pid)
 
 #define LAUNCHSERVICES_PATH "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/LaunchServices"
 #define LAUNCHSERVICES_SUFFIX "/LaunchServices.framework/Versions/A/LaunchServices"
+#define COREFOUNDATION_PATH "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+#define LIBSYSTEM_KERNEL_PATH "/usr/lib/system/libsystem_kernel.dylib"
 
-typedef struct { bool done, valid; uint64_t start, end; } check_in_range_t;
+typedef struct { bool done, valid; uint64_t start, end; } function_range_t;
 
 static uint64_t read_uleb128(const uint8_t **p, const uint8_t *end)
 {
     uint64_t value = 0; int shift = 0;
-    while (*p < end) {
+    while (*p < end && shift < 64) {
         uint8_t byte = *(*p)++;
         value |= (uint64_t)(byte & 0x7f) << shift;
         shift += 7;
@@ -567,15 +557,15 @@ static uint64_t read_uleb128(const uint8_t **p, const uint8_t *end)
     return value;
 }
 
-/* Offsets of _LSApplicationCheckIn's first byte and of the next function's,
-   from LaunchServices' header, in its slice for this CPU type. */
-static bool check_in_range_from_file(cpu_type_t cpu, uint64_t *start, uint64_t *end)
+/* Offsets of a symbol's first byte and of the next function's (from
+   LC_FUNCTION_STARTS), relative to __TEXT, in a Mach-O slice for `cpu`. */
+static bool function_range_from_file(const char *path, const char *symbol_name, cpu_type_t cpu, uint64_t *start, uint64_t *end)
 {
     bool found = false;
-    int fd = open(LAUNCHSERVICES_PATH, O_RDONLY);
+    int fd = open(path, O_RDONLY);
     if (fd < 0) return false;
     struct stat st;
-    if (fstat(fd, &st) != 0) { close(fd); return false; }
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return false; }
     const uint8_t *file = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (file == MAP_FAILED) return false;
@@ -608,15 +598,18 @@ static bool check_in_range_from_file(cpu_type_t cpu, uint64_t *start, uint64_t *
     bool have_text = false;
     for (uint32_t i = 0; i < header->ncmds; i++) {
         const struct load_command *lc = (const struct load_command *)command;
-        if (command + sizeof(*lc) > slice + slice_size || lc->cmdsize < sizeof(*lc)) goto done;
-        if (lc->cmd == LC_SEGMENT_64 && is_64 && strncmp(((const struct segment_command_64 *)lc)->segname, SEG_TEXT, 16) == 0) {
+        if (command + sizeof(*lc) > slice + slice_size || lc->cmdsize < sizeof(*lc)
+            || command + lc->cmdsize > slice + slice_size) goto done;
+        if (lc->cmd == LC_SEGMENT_64 && is_64 && lc->cmdsize >= sizeof(struct segment_command_64)
+            && strncmp(((const struct segment_command_64 *)lc)->segname, SEG_TEXT, 16) == 0) {
             text_address = ((const struct segment_command_64 *)lc)->vmaddr; text_size = ((const struct segment_command_64 *)lc)->vmsize; have_text = true;
         }
-        else if (lc->cmd == LC_SEGMENT && !is_64 && strncmp(((const struct segment_command *)lc)->segname, SEG_TEXT, 16) == 0) {
+        else if (lc->cmd == LC_SEGMENT && !is_64 && lc->cmdsize >= sizeof(struct segment_command)
+                 && strncmp(((const struct segment_command *)lc)->segname, SEG_TEXT, 16) == 0) {
             text_address = ((const struct segment_command *)lc)->vmaddr; text_size = ((const struct segment_command *)lc)->vmsize; have_text = true;
         }
-        else if (lc->cmd == LC_SYMTAB) symtab = (const struct symtab_command *)lc;
-        else if (lc->cmd == LC_FUNCTION_STARTS) function_starts = (const struct linkedit_data_command *)lc;
+        else if (lc->cmd == LC_SYMTAB && lc->cmdsize >= sizeof(struct symtab_command)) symtab = (const struct symtab_command *)lc;
+        else if (lc->cmd == LC_FUNCTION_STARTS && lc->cmdsize >= sizeof(struct linkedit_data_command)) function_starts = (const struct linkedit_data_command *)lc;
         command += lc->cmdsize;
     }
     if (!have_text || !symtab || !function_starts) goto done;
@@ -624,15 +617,17 @@ static bool check_in_range_from_file(cpu_type_t cpu, uint64_t *start, uint64_t *
         || (uint64_t)symtab->symoff + (uint64_t)symtab->nsyms * (is_64 ? sizeof(struct nlist_64) : sizeof(struct nlist)) > slice_size
         || (uint64_t)function_starts->dataoff + function_starts->datasize > slice_size) goto done;
 
-    /* The symbol. */
+    /* The symbol (excluding STAB entries, whose low bits can equal N_SECT). */
     const char *strings = (const char *)slice + symtab->stroff;
+    size_t sym_len = strlen(symbol_name);
     uint64_t symbol = 0;
     for (uint32_t i = 0; i < symtab->nsyms; i++) {
         uint32_t strx; uint8_t type; uint64_t value;
         if (is_64) { const struct nlist_64 *n = (const struct nlist_64 *)(slice + symtab->symoff) + i; strx = n->n_un.n_strx; type = n->n_type; value = n->n_value; }
         else { const struct nlist *n = (const struct nlist *)(slice + symtab->symoff) + i; strx = n->n_un.n_strx; type = n->n_type; value = n->n_value; }
-        if ((type & N_TYPE) != N_SECT || strx >= symtab->strsize) continue;
-        if (strcmp(strings + strx, "__LSApplicationCheckIn") == 0) { symbol = value; break; }
+        if ((type & N_STAB) || (type & N_TYPE) != N_SECT || strx >= symtab->strsize) continue;
+        size_t avail = symtab->strsize - strx;
+        if (avail > sym_len && memcmp(strings + strx, symbol_name, sym_len + 1) == 0) { symbol = value; break; }
     }
     if (!symbol) goto done;
 
@@ -648,7 +643,7 @@ static bool check_in_range_from_file(cpu_type_t cpu, uint64_t *start, uint64_t *
         if (at_symbol) { next = address; break; }
         if (address == symbol) at_symbol = true;
     }
-    if (!at_symbol) goto done;
+    if (!at_symbol || symbol < text_address || next <= symbol) goto done;
     *start = symbol - text_address;
     *end = next - text_address;
     found = true;
@@ -658,8 +653,23 @@ done:
     return found;
 }
 
-/* Where the task's LaunchServices is loaded. */
-static bool task_image_address(mach_port_t task, const char *suffix, bool *is_32_bit, uint64_t *address)
+static bool cached_function_range(pthread_mutex_t *lock, function_range_t cache[2],
+                                  const char *path, const char *symbol_name,
+                                  bool is_32_bit, function_range_t *out)
+{
+    pthread_mutex_lock(lock);
+    function_range_t *range = &cache[is_32_bit ? 1 : 0];
+    if (!range->done) {
+        range->valid = function_range_from_file(path, symbol_name, is_32_bit ? CPU_TYPE_I386 : CPU_TYPE_X86_64, &range->start, &range->end);
+        range->done = true;
+    }
+    *out = *range;
+    pthread_mutex_unlock(lock);
+    return out->valid;
+}
+
+/* Where a matching image is loaded in `task` (exact path or suffix match). */
+static bool task_image_address(mach_port_t task, const char *match, bool exact, bool *is_32_bit, uint64_t *address)
 {
     struct task_dyld_info info;
     mach_msg_type_number_t count = TASK_DYLD_INFO_COUNT;
@@ -671,7 +681,7 @@ static bool task_image_address(mach_port_t task, const char *suffix, bool *is_32
     uint32_t image_count = *(uint32_t *)(header + 4);
     uint64_t images = *is_32_bit ? *(uint32_t *)(header + 8) : *(uint64_t *)(header + 8);
     if (!images) return false;
-    size_t pointer_size = *is_32_bit ? 4 : 8, suffix_length = strlen(suffix);
+    size_t pointer_size = *is_32_bit ? 4 : 8, match_length = strlen(match);
     for (uint32_t i = 0; i < image_count; i++) {
         uint64_t entry[2] = { 0, 0 };   /* load address, path */
         uint8_t raw[16];
@@ -679,15 +689,22 @@ static bool task_image_address(mach_port_t task, const char *suffix, bool *is_32
         if (*is_32_bit) { entry[0] = *(uint32_t *)raw; entry[1] = *(uint32_t *)(raw + 4); }
         else { entry[0] = *(uint64_t *)raw; entry[1] = *(uint64_t *)(raw + 8); }
         if (!entry[1]) continue;
-        /* The path's last bytes: read its start, find its end. */
+        /* Read the path, falling back to the end of its page if 1024 bytes crosses into unmapped memory. */
         char path[1025];
         mach_vm_size_t got = 0;
-        /* (A read running past the end of the path's mapping fails: then a shorter one.) */
+        mach_vm_size_t to_page_end = PAGE_SIZE - (entry[1] & (PAGE_SIZE - 1));
+        if (to_page_end > 1024) to_page_end = 1024;
         if (mach_vm_read_overwrite(task, entry[1], 1024, (mach_vm_address_t)path, &got)
-            && mach_vm_read_overwrite(task, entry[1], 256, (mach_vm_address_t)path, &got)) continue;
+            && (to_page_end == 1024
+                || mach_vm_read_overwrite(task, entry[1], to_page_end, (mach_vm_address_t)path, &got))) continue;
         path[got] = 0;
         size_t length = strnlen(path, sizeof(path));
-        if (length >= suffix_length && strcmp(path + length - suffix_length, suffix) == 0) { *address = entry[0]; return true; }
+        if (exact) {
+            if (length == match_length && strcmp(path, match) == 0) { *address = entry[0]; return true; }
+        }
+        else if (length >= match_length && strcmp(path + length - match_length, match) == 0) {
+            *address = entry[0]; return true;
+        }
     }
     return false;
 }
@@ -699,6 +716,7 @@ static bool thread_has_caller_in(mach_port_t task, mach_port_t thread, uint64_t 
     mach_msg_type_number_t count = x86_THREAD_STATE_COUNT;
     if (thread_get_state(thread, x86_THREAD_STATE, (thread_state_t)&state, &count)) return false;
     bool is_64 = state.tsh.flavor == x86_THREAD_STATE64;
+    if (!is_64 && state.tsh.flavor != x86_THREAD_STATE32) return false;
     uint64_t frame = is_64 ? state.uts.ts64.__rbp : state.uts.ts32.__ebp;
     size_t pointer_size = is_64 ? 8 : 4;
     for (int depth = 0; depth < 64 && frame && !(frame & (pointer_size - 1)); depth++) {
@@ -716,7 +734,8 @@ static bool thread_has_caller_in(mach_port_t task, mach_port_t thread, uint64_t 
 
 /* Whether the thread is blocked in the kernel - as the one checking in is,
    waiting for launchservicesd's reply (in semaphore_wait_trap, under
-   xpc_connection_send_message_with_reply_sync). */
+   xpc_connection_send_message_with_reply_sync), or an idle main thread
+   waiting in mach_msg_trap inside __CFRunLoopServiceMachPort. */
 static bool thread_is_blocked(mach_port_t thread)
 {
     thread_basic_info_data_t info;
@@ -725,27 +744,114 @@ static bool thread_is_blocked(mach_port_t thread)
     return info.run_state == TH_STATE_WAITING;
 }
 
+/* Mavericks port: pre-resolve image addresses and function extents for
+   thread_is_idle_in_run_loop before suspending the target thread, so the
+   target is never held frozen across disk I/O or dyld image scanning. */
+static pthread_mutex_t idle_ranges_lock = PTHREAD_MUTEX_INITIALIZER;
+static function_range_t service_port_ranges[2];   /* [0] x86_64, [1] i386 */
+static function_range_t mach_msg_trap_ranges[2];  /* [0] x86_64, [1] i386 */
+static bool idle_lookup_logged[2];
+
+bool prepare_run_loop_idle_check(mach_port_t task, run_loop_idle_context_t *ctx)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    bool cf_32 = false, kernel_32 = false;
+    uint64_t cf_base = 0, kernel_base = 0;
+    if (!task_image_address(task, COREFOUNDATION_PATH, true, &cf_32, &cf_base)) return false;
+    if (!task_image_address(task, LIBSYSTEM_KERNEL_PATH, true, &kernel_32, &kernel_base)) return false;
+    if (cf_32 != kernel_32) return false;
+
+    function_range_t service_port, mach_msg_trap;
+    bool sp_ok = cached_function_range(&idle_ranges_lock, service_port_ranges,
+                                       COREFOUNDATION_PATH, "___CFRunLoopServiceMachPort",
+                                       cf_32, &service_port);
+    bool km_ok = cached_function_range(&idle_ranges_lock, mach_msg_trap_ranges,
+                                       LIBSYSTEM_KERNEL_PATH, "_mach_msg_trap",
+                                       cf_32, &mach_msg_trap);
+    if (!sp_ok || !km_ok) {
+        pthread_mutex_lock(&idle_ranges_lock);
+        if (!idle_lookup_logged[cf_32 ? 1 : 0]) {
+            idle_lookup_logged[cf_32 ? 1 : 0] = true;
+            syslog(LOG_ERR, "MIP: could not resolve %s for %s; catch-up idle check disabled for this arch",
+                   !sp_ok ? "___CFRunLoopServiceMachPort" : "_mach_msg_trap",
+                   cf_32 ? "i386" : "x86_64");
+        }
+        pthread_mutex_unlock(&idle_ranges_lock);
+        return false;
+    }
+
+    ctx->valid = true;
+    ctx->is_32_bit = cf_32;
+    ctx->mach_msg_trap_start = kernel_base + mach_msg_trap.start;
+    ctx->mach_msg_trap_end = kernel_base + mach_msg_trap.end;
+    ctx->service_port_start = cf_base + service_port.start;
+    ctx->service_port_end = cf_base + service_port.end;
+    return true;
+}
+
+/* Mavericks port: whether a suspended thread is genuinely idle in its
+   CFRunLoop - waiting in the kernel inside mach_msg_trap whose immediate
+   caller (mach_msg's return address) is inside __CFRunLoopServiceMachPort.
+
+   Checking only the mach_msg_trap syscall register is not enough: an active
+   callback can hold a non-recursive lock (such as CarbonCore's _CSCheckFix
+   mutex) across a synchronous Mach RPC (_scsclient_CacheableControl), or
+   __CFRunLoopServiceMachPort can call realloc/free. Requiring TH_STATE_WAITING,
+   PC inside _mach_msg_trap, and the direct frame's return address inside
+   __CFRunLoopServiceMachPort excludes both in-flight RPCs and allocator calls. */
+bool thread_is_idle_in_run_loop(mach_port_t task, mach_port_t thread, const run_loop_idle_context_t *ctx)
+{
+    if (!ctx || !ctx->valid) return false;
+    if (!thread_is_blocked(thread)) return false;
+
+    x86_thread_state_t state;
+    mach_msg_type_number_t count = x86_THREAD_STATE_COUNT;
+    if (thread_get_state(thread, x86_THREAD_STATE, (thread_state_t)&state, &count)) return false;
+
+    bool is_64 = state.tsh.flavor == x86_THREAD_STATE64;
+    if (is_64) {
+        if (ctx->is_32_bit) return false;
+        if (state.uts.ts64.__rax != 0x100001f) return false;   /* SYSCALL_CLASS_MACH | 31 */
+    }
+    else if (state.tsh.flavor == x86_THREAD_STATE32) {
+        if (!ctx->is_32_bit) return false;
+        if (state.uts.ts32.__eax != (uint32_t)-31) return false;
+    }
+    else {
+        return false;
+    }
+
+    uint64_t ip = is_64 ? state.uts.ts64.__rip : state.uts.ts32.__eip;
+    if (ip < ctx->mach_msg_trap_start || ip >= ctx->mach_msg_trap_end) return false;
+
+    /* mach_msg_trap is a leaf; rbp/ebp points to mach_msg's frame, whose saved
+       return address must lie directly inside __CFRunLoopServiceMachPort. */
+    uint64_t frame = is_64 ? state.uts.ts64.__rbp : state.uts.ts32.__ebp;
+    size_t pointer_size = is_64 ? 8 : 4;
+    if (!frame || (frame & (pointer_size - 1))) return false;
+    uint8_t raw[16];
+    mach_vm_size_t size = 0;
+    if (mach_vm_read_overwrite(task, frame, 2 * pointer_size, (mach_vm_address_t)raw, &size) || size != 2 * pointer_size) return false;
+    uint64_t return_address = is_64 ? *(uint64_t *)(raw + 8) : *(uint32_t *)(raw + 4);
+    return return_address > ctx->service_port_start && return_address <= ctx->service_port_end;
+}
+
 static pthread_mutex_t check_in_ranges_lock = PTHREAD_MUTEX_INITIALIZER;
-static check_in_range_t check_in_ranges[2];    /* [0] x86_64, [1] i386 */
+static function_range_t check_in_ranges[2];    /* [0] x86_64, [1] i386 */
 
 bool find_check_in_thread(mach_port_t task, mach_port_t *thread_out, const char **why)
 {
     bool is_32_bit = false;
     uint64_t launchservices = 0;
-    if (!task_image_address(task, LAUNCHSERVICES_SUFFIX, &is_32_bit, &launchservices)) {
+    if (!task_image_address(task, LAUNCHSERVICES_SUFFIX, false, &is_32_bit, &launchservices)) {
         *why = "LaunchServices not found in its images";
         return false;
     }
 
-    pthread_mutex_lock(&check_in_ranges_lock);
-    check_in_range_t *range = &check_in_ranges[is_32_bit ? 1 : 0];
-    if (!range->done) {
-        range->valid = check_in_range_from_file(is_32_bit ? CPU_TYPE_I386 : CPU_TYPE_X86_64, &range->start, &range->end);
-        range->done = true;
-    }
-    check_in_range_t r = *range;
-    pthread_mutex_unlock(&check_in_ranges_lock);
-    if (!r.valid) {
+    function_range_t r;
+    if (!cached_function_range(&check_in_ranges_lock, check_in_ranges,
+                               LAUNCHSERVICES_PATH, "__LSApplicationCheckIn",
+                               is_32_bit, &r)) {
         *why = "_LSApplicationCheckIn not found in LaunchServices";
         return false;
     }

@@ -32,10 +32,11 @@
 
    Unlike at check-in, such an application is not waiting at a known point, so
    the loader is only injected into one that has finished launching (it has
-   told LaunchServices it is ready) and whose main thread is idle, blocked in
-   mach_msg (its run loop); one still launching is waited for. The loader
-   handles loading after launch, as for a manual injection: SIMBL plugins load
-   at once.
+   told LaunchServices it is ready) and whose main thread is idle, waiting in
+   mach_msg_trap directly from __CFRunLoopServiceMachPort (not an arbitrary
+   in-flight Mach RPC); one still launching or busy is waited for. The loader
+   then defers bundle (and SIMBL plugin) loading to the main queue so the
+   stack unwinds before any bundle runs.
 
    Only on a fresh launchservicesd (at boot): when MIP is installed into a
    running session, the applications already running are left alone, as the
@@ -106,11 +107,13 @@ static catch_up_state catch_up_pid(pid_t pid, const char *dylib, bool ready)
         state = CATCH_UP_DONE;
     }
     else if (ready) {
+        run_loop_idle_context_t idle_ctx;
         mach_port_t thread = MACH_PORT_NULL;
-        if (get_thread_port_for_task(task, &thread) == KERN_SUCCESS) {
+        if (prepare_run_loop_idle_check(task, &idle_ctx)
+            && get_thread_port_for_task(task, &thread) == KERN_SUCCESS) {
             /* Suspended across the check and the injection, so it can't move on in between. */
             if (thread_suspend(thread) == KERN_SUCCESS) {
-                if (thread_is_in_mach_msg(thread)) {
+                if (thread_is_idle_in_run_loop(task, thread, &idle_ctx)) {
                     kern_return_t ret = inject_to_task_thread(task, thread, dylib);
                     if (ret == KERN_SUCCESS) {
                         thread_abort(thread);   /* wake it from mach_msg into the injected call; mach_msg resumes after */
