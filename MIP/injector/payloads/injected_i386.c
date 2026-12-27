@@ -80,12 +80,14 @@ void c_entry(void)
 
 /* Mavericks port: Xcode 6's clang has no x86-32 interrupt attribute, so the
    entry point saves all general purpose, SSE and flags state by hand, aligns
-   the stack for the C call, and restores everything afterwards. */
+   the stack for the C call, and restores everything afterwards. Save the
+   pre-aligned %esp in %ebx (callee-saved and restored by popal) rather than
+   %ebp so the interrupted thread's frame chain stays intact for backtrace(). */
 void __attribute__((naked)) entry(void)
 {
     __asm__ ("pushfl\n"
              "pushal\n"
-             "movl %esp, %ebp\n"        // ebp is restored by popal
+             "movl %esp, %ebx\n"        // ebx is callee-saved and restored by popal
              "subl $128, %esp\n"
              "andl $-16, %esp\n"
              "movdqu %xmm0, 0(%esp)\n"
@@ -105,7 +107,7 @@ void __attribute__((naked)) entry(void)
              "movdqu 80(%esp), %xmm5\n"
              "movdqu 96(%esp), %xmm6\n"
              "movdqu 112(%esp), %xmm7\n"
-             "movl %ebp, %esp\n"
+             "movl %ebx, %esp\n"
              "popal\n"
              "popfl\n"
              "ret\n");

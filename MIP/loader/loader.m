@@ -160,8 +160,10 @@ static void load_bundles(void)
    from the main queue, between events.
 
    Injected by other means - by hand with `inject`, or caught up at boot, into
-   an application already running - the loader loads at once (or, before the
-   application exists, at -[NSApplication init]). */
+   an application already running - the loader defers bundle loading to the
+   main queue (or, before the application exists, to -[NSApplication init]) so
+   the hijacked stack unwinds and releases any locks it held before bundles
+   run. */
 
 static bool running_inside_check_in(void)
 {
@@ -211,9 +213,8 @@ static void __attribute__((constructor)) loader(void)
         return;
     }
     if (load_at_application_init()) return;           /* AppKit, no application yet */
-    if (!main_thread) {
-        dispatch_async(dispatch_get_main_queue(), ^{ load_bundles(); });
-        return;
-    }
-    load_bundles();                                   /* injected into a running application */
+    /* Caught up at boot, manual `inject`, or a background thread: defer to the
+       main queue so the hijacked call stack unwinds and releases any non-recursive
+       locks (such as CarbonCore's _CSCheckFix mutex) before bundles load. */
+    dispatch_async(dispatch_get_main_queue(), ^{ load_bundles(); });
 }
