@@ -10,6 +10,7 @@
 
 #include "loader.h"
 #include "simbl_compat.h"
+#include "injector/inject/loginwindow.h"
 
 #define objc_collectingEnabled() (@selector(retain) == @selector(release))
 
@@ -198,12 +199,20 @@ static bool load_at_application_init(void)
     return true;
 }
 
+static bool running_in_loginwindow(void)
+{
+    char path[PATH_MAX];
+    uint32_t length = sizeof(path);
+    return _NSGetExecutablePath(path, &length) == 0 && strcmp(path, LOGINWINDOW_PATH) == 0;
+}
+
 static void __attribute__((constructor)) loader(void)
 {
     /* Mavericks port: nothing is loaded into setuid/setgid processes (see
-       process_is_setugid in injector/inject/inject.c, which should already
-       have kept the loader out; this covers manual injection too). */
-    if (issetugid()) return;
+       process_is_off_limits in injector/inject/inject.c, which should
+       already have kept the loader out; this covers manual injection too),
+       except loginwindow. */
+    if (issetugid() && !running_in_loginwindow()) return;
 
     bool main_thread = pthread_main_np() != 0;
     if (main_thread && running_inside_check_in()) {   /* an application checking in */

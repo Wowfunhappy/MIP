@@ -17,6 +17,8 @@
 #include <libkern/OSByteOrder.h>
 #include <injector/payloads/injected.h>
 #include "inject.h"
+#include "loginwindow.h"
+#include <libproc.h>
 
 #ifndef __x86_64__
 typedef struct {
@@ -509,14 +511,25 @@ bool thread_is_in_mach_msg(mach_port_t thread)
    use of NSApplication or NSWindow logs "...is running setugid(), which is
    not allowed." and exits. A process like VMware Fusion's vmware-vmx (setuid
    root) links AppKit without using it, and a bundle loaded into it - any
-   that touches NSWindow as it loads - kills it. The loader checks too. */
-bool process_is_setugid(pid_t pid)
+   that touches NSWindow as it loads - kills it. The loader checks too.
+
+   loginwindow is the exception: launchd starts it as root, and it takes on the
+   user's effective ID as the user logs in, which sets P_SUGID. It is an
+   application like any other, and AppKit makes its check once, in
+   -[NSApplication init], before that. (See loginwindow.h.) */
+static bool process_is_loginwindow(pid_t pid)
+{
+    char path[PROC_PIDPATHINFO_MAXSIZE] = "";
+    return proc_pidpath(pid, path, sizeof(path)) > 0 && strcmp(path, LOGINWINDOW_PATH) == 0;
+}
+
+bool process_is_off_limits(pid_t pid)
 {
     struct kinfo_proc info;
     size_t size = sizeof(info);
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
     if (sysctl(mib, 4, &info, &size, NULL, 0) != 0 || size == 0) return true;  /* unknown: leave it alone */
-    return (info.kp_proc.p_flag & P_SUGID) != 0;
+    return (info.kp_proc.p_flag & P_SUGID) != 0 && !process_is_loginwindow(pid);
 }
 
 /* Mavericks port: the thread that is checking in.

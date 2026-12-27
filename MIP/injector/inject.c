@@ -98,7 +98,7 @@ typedef enum { CATCH_UP_DONE, CATCH_UP_WAIT } catch_up_state;
 /* Injects dylib into pid if it is ready, idle, and doesn't have it yet. */
 static catch_up_state catch_up_pid(pid_t pid, const char *dylib, bool ready)
 {
-    if (process_is_setugid(pid)) return CATCH_UP_DONE;
+    if (process_is_off_limits(pid)) return CATCH_UP_DONE;
     mach_port_t task = MACH_PORT_NULL;
     if (task_for_pid(mach_task_self(), pid, &task)) return CATCH_UP_DONE;   /* gone */
     catch_up_state state = CATCH_UP_WAIT;
@@ -181,7 +181,7 @@ static void catch_up(const char *dylib, pid_t server)
         for (unsigned j = 0; j < done_count; j++) {
             if (done[j] == pid) handled = true;
         }
-        if (pid > 0 && pid != server && !handled && !pid_has_image(pid, dylib) && !process_is_setugid(pid)) {
+        if (pid > 0 && pid != server && !handled && !pid_has_image(pid, dylib) && !process_is_off_limits(pid)) {
             syslog(LOG_NOTICE, "MIP: %d had checked in before launchservicesd was hooked, but never became ready and idle; %s was not injected", pid, dylib);
         }
     }

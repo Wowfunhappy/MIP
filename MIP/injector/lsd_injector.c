@@ -50,7 +50,7 @@ static const char *MIP_root_path(void)
     return ret;
 }
 
-/* Mavericks port: process_is_setugid (inject/inject.c) keeps setuid/setgid
+/* Mavericks port: process_is_off_limits (inject/inject.c) keeps setuid/setgid
    processes out. */
 
 static void handleClientMessageHook_common(uint64_t command, xpc_object_t dict)
@@ -71,7 +71,7 @@ static void handleClientMessageHook_common(uint64_t command, xpc_object_t dict)
         audit_token_t token;
         xpc_dictionary_get_audit_token(dict, &token);
         pid_t pid = audit_token_to_pid(token);
-        if (process_is_setugid(pid)) return;
+        if (process_is_off_limits(pid)) return;
 
         /* Mavericks port: into the thread that is checking in (blocked until
            we reply; usually the main thread), or not at all - see
