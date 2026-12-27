@@ -10,7 +10,7 @@
 #  - Installed with a .pkg (`make pkg` builds build/MIP.pkg), not `make install`.
 
 .SECONDARY:
-.PHONY: all pkg uninstall clean
+.PHONY: all test pkg uninstall clean
 
 SYSROOT ?= $(shell xcrun --show-sdk-path 2> /dev/null)
 MIN_OS := -mmacosx-version-min=10.9
@@ -40,6 +40,9 @@ CODESIGN_TARGET := @true
 endif
 
 all: build/lsdinjector.dylib build/loader.dylib build/inject
+
+test: all
+	SYSROOT="$(SYSROOT)" sh tests/run_tests.sh
 
 build/lsdinjector.dylib: build/injector/lsd_injector.c.o build/injector/direct_inject.c.o build/injector/injector.o
 	$(CC) $(LDFLAGS) -arch x86_64 $^ -lbsm -shared -o $@
