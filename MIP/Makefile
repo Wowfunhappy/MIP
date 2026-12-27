@@ -12,7 +12,9 @@
 .SECONDARY:
 .PHONY: all test pkg uninstall clean
 
-SYSROOT ?= $(shell xcrun --show-sdk-path 2> /dev/null)
+# With only the Command Line Tools installed, 10.9's xcrun prints no SDK path;
+# the headers are in /usr/include.
+SYSROOT ?= $(or $(shell xcrun --show-sdk-path 2> /dev/null),/)
 MIN_OS := -mmacosx-version-min=10.9
 CFLAGS := -g $(MIN_OS) -isysroot $(SYSROOT) -I. -Werror -O3 -Wno-unknown-warning-option -Wno-deprecated-declarations
 LDFLAGS := -g $(MIN_OS) -isysroot $(SYSROOT)
