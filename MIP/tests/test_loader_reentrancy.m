@@ -24,6 +24,10 @@ __attribute__((visibility("default"))) id NSApp = nil;
     }
     return self;
 }
+- (BOOL)isRunning
+{
+    return YES;
+}
 @end
 
 static pthread_mutex_t g_repro_lock = PTHREAD_MUTEX_INITIALIZER;

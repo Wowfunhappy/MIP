@@ -3,6 +3,7 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <errno.h>
 #include <sys/types.h>
 #include <signal.h>
@@ -51,6 +52,8 @@ extern const CFStringRef _kLSPIDKey;
 extern const CFStringRef _kLSApplicationHasSignalledItIsReadyKey;
 
 #define CATCH_UP_SECONDS 30
+#define CATCH_UP_MAX_FAILURES 3
+#define IDLE_WAIT_SECONDS 5
 #ifndef FRESH_SECONDS
 #define FRESH_SECONDS 60
 #endif
@@ -94,7 +97,7 @@ static const char *inject_verified(pid_t pid, const char *dylib)
     return error;
 }
 
-typedef enum { CATCH_UP_DONE, CATCH_UP_WAIT } catch_up_state;
+typedef enum { CATCH_UP_DONE, CATCH_UP_WAIT, CATCH_UP_RETRY } catch_up_state;
 
 /* Injects dylib into pid if it is ready, idle, and doesn't have it yet. */
 static catch_up_state catch_up_pid(pid_t pid, const char *dylib, bool ready)
@@ -118,11 +121,12 @@ static catch_up_state catch_up_pid(pid_t pid, const char *dylib, bool ready)
                     if (ret == KERN_SUCCESS) {
                         thread_abort(thread);   /* wake it from mach_msg into the injected call; mach_msg resumes after */
                         syslog(LOG_NOTICE, "MIP: %d had checked in before launchservicesd was hooked; injected %s", pid, dylib);
+                        state = CATCH_UP_DONE;
                     }
                     else {
                         syslog(LOG_ERR, "MIP: injecting %s into %d failed: %d", dylib, pid, ret);
+                        state = CATCH_UP_RETRY;
                     }
-                    state = CATCH_UP_DONE;
                 }
                 thread_resume(thread);
             }
@@ -133,16 +137,97 @@ static catch_up_state catch_up_pid(pid_t pid, const char *dylib, bool ready)
     return state;
 }
 
+static uint64_t monotonic_ms(void)
+{
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return (mach_absolute_time() * tb.numer) / (tb.denom * 1000000ULL);
+}
+
+/* Safe-point manual injection (-i / --idle): wait up to IDLE_WAIT_SECONDS for
+   the target's main thread to be idle in __CFRunLoopServiceMachPort before
+   hijacking and aborting mach_msg_trap. */
+static const char *inject_to_pid_when_idle(pid_t pid, const char *dylib)
+{
+    mach_port_t task = MACH_PORT_NULL;
+    kern_return_t ret = task_for_pid(mach_task_self(), pid, &task);
+    if (ret) {
+        syslog(LOG_ERR, "MIP: task_for_pid(%d) failed: %d", pid, ret);
+        return "Failed to obtain task for PID.";
+    }
+
+    run_loop_idle_context_t idle_ctx;
+    if (!prepare_run_loop_idle_check(task, &idle_ctx)) {
+        mach_port_deallocate(mach_task_self(), task);
+        return "Target does not have verifiable CoreFoundation/libsystem_kernel images for --idle.";
+    }
+
+    const char *error = "Target main thread did not become idle in its run loop.";
+    uint64_t deadline_ms = monotonic_ms() + (uint64_t)IDLE_WAIT_SECONDS * 1000ULL;
+    for (;;) {
+        mach_port_t thread = MACH_PORT_NULL;
+        if (get_thread_port_for_task(task, &thread) != KERN_SUCCESS) {
+            error = "Target process exited before becoming idle.";
+            break;
+        }
+        bool done = false;
+        if (thread_suspend(thread) == KERN_SUCCESS) {
+            if (thread_is_idle_in_run_loop(task, thread, &idle_ctx)) {
+                ret = inject_to_task_thread(task, thread, dylib);
+                if (ret == KERN_SUCCESS) {
+                    kern_return_t abort_ret = thread_abort(thread);
+                    error = abort_ret ? "Injection succeeded, but the injected library will only run after the main thread wakes up."
+                                      : NULL;
+                }
+                else {
+                    syslog(LOG_ERR, "MIP: injecting %s into %d failed: %d", dylib, pid, ret);
+                    error = "Injection failed, check Console for details.";
+                }
+                done = true;
+            }
+            thread_resume(thread);
+        }
+        mach_port_deallocate(mach_task_self(), thread);
+        if (done || monotonic_ms() >= deadline_ms) break;
+        usleep(50000);
+    }
+
+    mach_port_deallocate(mach_task_self(), task);
+    return error;
+}
+
+typedef struct {
+    pid_t pid;
+    bool done;
+    unsigned failures;
+} catch_up_entry_t;
+
+static catch_up_entry_t *find_or_add_entry(catch_up_entry_t *entries, unsigned *count, unsigned capacity, pid_t pid)
+{
+    for (unsigned i = 0; i < *count; i++) {
+        if (entries[i].pid == pid) return &entries[i];
+    }
+    if (*count >= capacity) return NULL;
+    catch_up_entry_t *e = &entries[(*count)++];
+    e->pid = pid;
+    e->done = false;
+    e->failures = 0;
+    return e;
+}
+
 static void catch_up(const char *dylib, pid_t server)
 {
     /* MIP's kill switch: <MIP root>/disabled, beside the loader. */
     char disabled[PATH_MAX];
-    snprintf(disabled, sizeof(disabled), "%s/disabled", dirname((char *)strdup(dylib)));
+    char *dylib_copy = strdup(dylib);
+    if (!dylib_copy) return;
+    snprintf(disabled, sizeof(disabled), "%s/disabled", dirname(dylib_copy));
+    free(dylib_copy);
 
-    /* Each application is handled once: one injected into may not have run the
-       injected call yet, and would still look idle. */
-    pid_t done[1024];
-    unsigned done_count = 0;
+    /* Each application is handled once on success, and retried up to
+       CATCH_UP_MAX_FAILURES times on transient injection errors. */
+    catch_up_entry_t entries[1024];
+    unsigned entry_count = 0;
 
     time_t deadline = time(NULL) + CATCH_UP_SECONDS;
     do {
@@ -156,13 +241,21 @@ static void catch_up(const char *dylib, pid_t server)
             CFTypeRef ready = _LSCopyApplicationInformationItem(kLSDefaultSessionID, asn, _kLSApplicationHasSignalledItIsReadyKey);
             pid_t pid = 0;
             if (number && CFGetTypeID(number) == CFNumberGetTypeID()) CFNumberGetValue(number, kCFNumberIntType, &pid);
-            bool handled = false;
-            for (unsigned j = 0; j < done_count; j++) {
-                if (done[j] == pid) handled = true;
-            }
-            if (pid > 0 && pid != server && pid != getpid() && !handled) {
-                if (catch_up_pid(pid, dylib, ready == kCFBooleanTrue) == CATCH_UP_WAIT) pending = true;
-                else if (done_count < sizeof(done) / sizeof(done[0])) done[done_count++] = pid;
+            if (pid > 0 && pid != server && pid != getpid()) {
+                catch_up_entry_t *entry = find_or_add_entry(entries, &entry_count, sizeof(entries) / sizeof(entries[0]), pid);
+                if (entry && !entry->done) {
+                    catch_up_state st = catch_up_pid(pid, dylib, ready == kCFBooleanTrue);
+                    if (st == CATCH_UP_DONE) {
+                        entry->done = true;
+                    }
+                    else if (st == CATCH_UP_RETRY) {
+                        if (++entry->failures >= CATCH_UP_MAX_FAILURES) entry->done = true;
+                        else pending = true;
+                    }
+                    else {
+                        pending = true;
+                    }
+                }
             }
             if (number) CFRelease(number);
             if (ready) CFRelease(ready);
@@ -180,11 +273,14 @@ static void catch_up(const char *dylib, pid_t server)
         pid_t pid = 0;
         if (number && CFGetTypeID(number) == CFNumberGetTypeID()) CFNumberGetValue(number, kCFNumberIntType, &pid);
         if (number) CFRelease(number);
-        bool handled = false;
-        for (unsigned j = 0; j < done_count; j++) {
-            if (done[j] == pid) handled = true;
+        bool handled_or_attempted = false;
+        for (unsigned j = 0; j < entry_count; j++) {
+            if (entries[j].pid == pid && (entries[j].done || entries[j].failures > 0)) {
+                handled_or_attempted = true;
+            }
         }
-        if (pid > 0 && pid != server && !handled && !pid_has_image(pid, dylib) && !process_is_off_limits(pid)) {
+        if (pid > 0 && pid != server && pid != getpid() && !handled_or_attempted
+            && !pid_has_image(pid, dylib) && !process_is_off_limits(pid)) {
             syslog(LOG_NOTICE, "MIP: %d had checked in before launchservicesd was hooked, but never became ready and idle; %s was not injected", pid, dylib);
         }
     }
@@ -194,10 +290,11 @@ static void catch_up(const char *dylib, pid_t server)
 int main(int argc, const char **argv)
 {
     bool wait_for_process = false;
+    bool wait_for_idle = false;
     unsigned delay = 0;
     const char *catch_up_dylib = NULL;
 
-    /* inject pid/name dylib [-w[delay]] [-c dylib] */
+    /* inject [-i|--idle] pid/name dylib [-w[delay] [-c dylib]] */
     int positional = 0;
     const char *target = NULL, *dylib = NULL;
     bool usage_error = false;
@@ -205,6 +302,9 @@ int main(int argc, const char **argv)
         if (argv[i][0] == '-' && argv[i][1] == 'w') {
             wait_for_process = true;
             delay = atoi(argv[i] + 2);
+        }
+        else if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "--idle") == 0) {
+            wait_for_idle = true;
         }
         else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
             catch_up_dylib = argv[++i];
@@ -222,8 +322,8 @@ int main(int argc, const char **argv)
         }
     }
 
-    if (usage_error || positional != 2 || (catch_up_dylib && !wait_for_process)) {
-        fprintf(stderr, "Usage: %s pid/name dylib [-w[delay] [-c dylib]]\n", argv[0]);
+    if (usage_error || positional != 2 || (catch_up_dylib && !wait_for_process) || (wait_for_idle && wait_for_process)) {
+        fprintf(stderr, "Usage: %s [-i|--idle] pid/name dylib [-w[delay] [-c dylib]]\n", argv[0]);
         exit(-1);
     }
 
@@ -289,7 +389,9 @@ int main(int argc, const char **argv)
 
     fprintf(stderr, "Injecting to process %d\n", pid);
 
-    const char *error = wait_for_process ? inject_verified(pid, dylib) : inject_to_pid(pid, dylib, true);
+    const char *error = wait_for_process ? inject_verified(pid, dylib)
+                      : wait_for_idle    ? inject_to_pid_when_idle(pid, dylib)
+                                         : inject_to_pid(pid, dylib, true);
     if (error) {
         fprintf(stderr, "Injection failed: %s\n", error);
         exit(1);

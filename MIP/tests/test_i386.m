@@ -33,6 +33,10 @@ __attribute__((visibility("default"))) id NSApp = nil;
     if (self) NSApp = self;
     return self;
 }
+- (BOOL)isRunning
+{
+    return YES;
+}
 @end
 
 static volatile int g_bundle_loaded = 0;

@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
 #include <alloca.h>
@@ -189,7 +190,7 @@ kern_return_t inject_call_to_thread_x86_64(mach_port_t task, mach_port_t thread,
     kern_return_t ret = KERN_SUCCESS;
     
     ret = thread_suspend(thread);
-    if (ret) goto exit;
+    if (ret) return ret;
     
     ret = thread_get_state_x86_64(task, thread, &state);
     if (ret) goto exit;
@@ -200,31 +201,63 @@ kern_return_t inject_call_to_thread_x86_64(mach_port_t task, mach_port_t thread,
     }
     
 #ifdef __x86_64__
-    /* Push PC */
-    state.__rsp -= sizeof(state.__rip);
-    mach_vm_write(task, state.__rsp, (vm_offset_t)&state.__rip, sizeof(state.__rip));
-    
-    /* x86-64 stack % 16 must be 8 bytes after a call instruction */
-    if ((state.__rsp & 0xF) == 0) {
-        /* Push a nop function as a return address, for alignment */
-        state.__rsp -= sizeof(state.__rip);
-        mach_vm_write(task, state.__rsp, (vm_offset_t)&ret_addr, sizeof(ret_addr));
+    /* Compute the exact 8- or 16-byte frame to push below __rsp so we can
+       save the original bytes (which lie inside the SysV AMD64 red zone),
+       write atomically in one mach_vm_write, and roll back if thread_set_state fails. */
+    uint64_t new_rsp = state.__rsp - sizeof(state.__rip);
+    uint64_t frame[2];
+    size_t frame_size;
+    if ((new_rsp & 0xF) == 0) {
+        /* x86-64 stack % 16 must be 8 bytes after a call instruction:
+           push a nop ret_addr below the saved rip for alignment. */
+        new_rsp -= sizeof(state.__rip);
+        frame[0] = ret_addr;
+        frame[1] = state.__rip;
+        frame_size = sizeof(frame);
     }
-    
-    /* Update PC */
+    else {
+        frame[0] = state.__rip;
+        frame_size = sizeof(frame[0]);
+    }
+
+    uint8_t saved_stack[16];
+    mach_vm_size_t read_size = 0;
+    ret = mach_vm_read_overwrite(task, new_rsp, frame_size, (mach_vm_address_t)saved_stack, &read_size);
+    if (ret || read_size != frame_size) {
+        if (!ret) ret = KERN_INVALID_ADDRESS;
+        goto exit;
+    }
+
+    ret = mach_vm_write(task, new_rsp, (vm_offset_t)frame, (mach_msg_type_number_t)frame_size);
+    if (ret) goto exit;
+
+    state.__rsp = new_rsp;
     state.__rip = function;
 #else
     /* Push a NOP function as a return address for alignment, followed by our call */
-    state.__rsp -= sizeof(state.__rip) * 2;
+    uint64_t new_rsp = state.__rsp - sizeof(state.__rip) * 2;
     uint64_t stack[2] = {
         ret_addr,
         function,
     };
-    mach_vm_write(task, state.__rsp, (vm_offset_t)&stack, sizeof(stack));
+    uint8_t saved_stack[16];
+    mach_vm_size_t read_size = 0;
+    size_t frame_size = sizeof(stack);
+    ret = mach_vm_read_overwrite(task, new_rsp, frame_size, (mach_vm_address_t)saved_stack, &read_size);
+    if (ret || read_size != frame_size) {
+        if (!ret) ret = KERN_INVALID_ADDRESS;
+        goto exit;
+    }
+    ret = mach_vm_write(task, new_rsp, (vm_offset_t)&stack, (mach_msg_type_number_t)frame_size);
+    if (ret) goto exit;
+    state.__rsp = new_rsp;
 #endif
     
     ret = thread_set_state_x86_64(task, thread, &state);
-    if (ret) goto exit;
+    if (ret) {
+        mach_vm_write(task, new_rsp, (vm_offset_t)saved_stack, (mach_msg_type_number_t)frame_size);
+        goto exit;
+    }
     
 exit:
     thread_resume(thread);
@@ -239,7 +272,7 @@ kern_return_t inject_call_to_thread_arm(mach_port_t task, mach_port_t thread, ui
     kern_return_t ret = KERN_SUCCESS;
     
     ret = thread_suspend(thread);
-    if (ret) goto exit;
+    if (ret) return ret;
     
     ret = thread_get_state(thread, ARM_THREAD_STATE64, (thread_state_t) &state, &size);
     if (ret) goto exit;
@@ -270,7 +303,7 @@ kern_return_t inject_call_to_thread_i386(mach_port_t task, mach_port_t thread, u
     kern_return_t ret = KERN_SUCCESS;
 
     ret = thread_suspend(thread);
-    if (ret) goto exit;
+    if (ret) return ret;
 
     ret = thread_get_state(thread, x86_THREAD_STATE32, (thread_state_t) &state, &size);
     if (ret) goto exit;
@@ -280,21 +313,38 @@ kern_return_t inject_call_to_thread_i386(mach_port_t task, mach_port_t thread, u
         goto exit;
     }
 
-    /* Push PC */
-    state.__esp -= sizeof(state.__eip);
-    mach_vm_write(task, state.__esp, (vm_offset_t)&state.__eip, sizeof(state.__eip));
+    /* Build the 4..16 byte aligned return sequence in one buffer, save the
+       existing bytes first, write atomically, and roll back on thread_set_state failure. */
+    uint32_t new_esp = state.__esp - sizeof(state.__eip);
+    unsigned pad_count = 0;
+    while ((new_esp & 0xF) != 0xC) {
+        new_esp -= sizeof(state.__eip);
+        pad_count++;
+    }
+    uint32_t frame[4];
+    for (unsigned i = 0; i < pad_count; i++) frame[i] = ret_addr;
+    frame[pad_count] = state.__eip;
+    size_t frame_size = (pad_count + 1) * sizeof(uint32_t);
 
-    /* x86-32 stack % 16 must be 0xC bytes after a call instruction */
-    while ((state.__esp & 0xF) != 0xC) {
-        /* Push a nop function as a return address, for alignment */
-        state.__esp -= sizeof(state.__eip);
-        mach_vm_write(task, state.__esp, (vm_offset_t)&ret_addr, sizeof(ret_addr));
+    uint8_t saved_stack[16];
+    mach_vm_size_t read_size = 0;
+    ret = mach_vm_read_overwrite(task, new_esp, frame_size, (mach_vm_address_t)saved_stack, &read_size);
+    if (ret || read_size != frame_size) {
+        if (!ret) ret = KERN_INVALID_ADDRESS;
+        goto exit;
     }
 
-    /* Update PC */
+    ret = mach_vm_write(task, new_esp, (vm_offset_t)frame, (mach_msg_type_number_t)frame_size);
+    if (ret) goto exit;
+
+    /* Update PC and SP */
+    state.__esp = new_esp;
     state.__eip = function;
     ret = thread_set_state(thread, x86_THREAD_STATE32, (thread_state_t) &state, size);
-    if (ret) goto exit;
+    if (ret) {
+        mach_vm_write(task, new_esp, (vm_offset_t)saved_stack, (mach_msg_type_number_t)frame_size);
+        goto exit;
+    }
 
 exit:
     thread_resume(thread);
@@ -308,6 +358,10 @@ kern_return_t get_thread_port_for_task(mach_port_t task, mach_port_t *thread)
     mach_msg_type_number_t thread_list_count = 0;
     kern_return_t ret = task_threads(task, &thread_list, &thread_list_count);
     if (ret) return ret;
+    if (thread_list_count == 0) {
+        if (thread_list) vm_deallocate(mach_task_self(), (vm_address_t) thread_list, 0);
+        return KERN_FAILURE;
+    }
     /* The first thread returned is the first thread created in the task, which is the main thread.
        This was verified in the kernel sources. */
     *thread = thread_list[0];
@@ -340,7 +394,7 @@ static bool is_arm(mach_port_t task)
 }
 
 kern_return_t inject_stub_to_task(mach_port_t task, mach_vm_address_t *addr, mach_vm_address_t *ret_addr,
-                                  const char *argument, bool is_arm, bool *is_32_bit)
+                                  mach_vm_size_t *alloc_size, const char *argument, bool is_arm, bool *is_32_bit)
 {
     mach_msg_type_number_t count = TASK_DYLD_INFO_COUNT;
     struct task_dyld_info info;
@@ -354,7 +408,7 @@ kern_return_t inject_stub_to_task(mach_port_t task, mach_vm_address_t *addr, mac
     if (*is_32_bit) {
         code_size = &injected_i386_end - &injected_i386_start + 1; // +1 for the injected ret instruction, for stack alignment
         code = alloca(code_size);
-        memcpy(code, &injected_i386_start, code_size);
+        memcpy(code, &injected_i386_start, code_size - 1);
         code[code_size - 1] = 0xc3; // ret;
         
         uint32_t dyld_magic = DYLD_MAGIC_32;
@@ -393,7 +447,11 @@ kern_return_t inject_stub_to_task(mach_port_t task, mach_vm_address_t *addr, mac
     if (ret) return ret;
     
     ret = mach_vm_write(task, *addr, (vm_offset_t) code, (mach_msg_type_number_t) code_size);
-    if (ret) return ret;
+    if (ret) {
+        mach_vm_deallocate(task, *addr, code_size);
+        *addr = 0;
+        return ret;
+    }
     
     vm_prot_t prot = VM_PROT_READ | VM_PROT_EXECUTE;
 #ifndef __x86_64__
@@ -403,9 +461,14 @@ kern_return_t inject_stub_to_task(mach_port_t task, mach_vm_address_t *addr, mac
 #endif
     
     ret = vm_protect(task, *addr, code_size, FALSE, prot);
-    if (ret) return ret;
+    if (ret) {
+        mach_vm_deallocate(task, *addr, code_size);
+        *addr = 0;
+        return ret;
+    }
     
     *ret_addr = *addr + code_size - 1;
+    if (alloc_size) *alloc_size = code_size;
     
     return KERN_SUCCESS;
 }
@@ -437,10 +500,11 @@ kern_return_t inject_to_task_thread(mach_port_t task, mach_port_t thread, const 
     
     mach_vm_address_t code_addr = 0;
     mach_vm_address_t ret_addr = 0;
+    mach_vm_size_t code_size = 0;
     bool is_32_bit = false;
     bool arm = is_arm(task);
     
-    if ((ret = inject_stub_to_task(task, &code_addr, &ret_addr, argument, arm, &is_32_bit))) {
+    if ((ret = inject_stub_to_task(task, &code_addr, &ret_addr, &code_size, argument, arm, &is_32_bit))) {
         return ret;
     }
     
@@ -457,6 +521,9 @@ kern_return_t inject_to_task_thread(mach_port_t task, mach_port_t thread, const 
         ret = inject_call_to_thread_x86_64(task, thread, code_addr, ret_addr);
     }
     
+    if (ret) {
+        mach_vm_deallocate(task, code_addr, code_size);
+    }
     return ret;
 }
 
@@ -543,7 +610,7 @@ bool process_is_off_limits(pid_t pid)
 #define COREFOUNDATION_PATH "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
 #define LIBSYSTEM_KERNEL_PATH "/usr/lib/system/libsystem_kernel.dylib"
 
-typedef struct { bool done, valid; uint64_t start, end; } function_range_t;
+typedef struct { bool done, valid, has_uuid; uint64_t start, end; uint8_t uuid[16]; } function_range_t;
 
 static uint64_t read_uleb128(const uint8_t **p, const uint8_t *end)
 {
@@ -558,10 +625,13 @@ static uint64_t read_uleb128(const uint8_t **p, const uint8_t *end)
 }
 
 /* Offsets of a symbol's first byte and of the next function's (from
-   LC_FUNCTION_STARTS), relative to __TEXT, in a Mach-O slice for `cpu`. */
-static bool function_range_from_file(const char *path, const char *symbol_name, cpu_type_t cpu, uint64_t *start, uint64_t *end)
+   LC_FUNCTION_STARTS), relative to __TEXT, plus LC_UUID if present,
+   in a Mach-O slice for `cpu`. */
+static bool function_range_from_file(const char *path, const char *symbol_name, cpu_type_t cpu,
+                                     uint64_t *start, uint64_t *end, bool *has_uuid, uint8_t uuid_out[16])
 {
     bool found = false;
+    *has_uuid = false;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return false;
     struct stat st;
@@ -610,6 +680,10 @@ static bool function_range_from_file(const char *path, const char *symbol_name, 
         }
         else if (lc->cmd == LC_SYMTAB && lc->cmdsize >= sizeof(struct symtab_command)) symtab = (const struct symtab_command *)lc;
         else if (lc->cmd == LC_FUNCTION_STARTS && lc->cmdsize >= sizeof(struct linkedit_data_command)) function_starts = (const struct linkedit_data_command *)lc;
+        else if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
+            memcpy(uuid_out, ((const struct uuid_command *)lc)->uuid, 16);
+            *has_uuid = true;
+        }
         command += lc->cmdsize;
     }
     if (!have_text || !symtab || !function_starts) goto done;
@@ -660,12 +734,58 @@ static bool cached_function_range(pthread_mutex_t *lock, function_range_t cache[
     pthread_mutex_lock(lock);
     function_range_t *range = &cache[is_32_bit ? 1 : 0];
     if (!range->done) {
-        range->valid = function_range_from_file(path, symbol_name, is_32_bit ? CPU_TYPE_I386 : CPU_TYPE_X86_64, &range->start, &range->end);
+        range->valid = function_range_from_file(path, symbol_name, is_32_bit ? CPU_TYPE_I386 : CPU_TYPE_X86_64,
+                                                &range->start, &range->end, &range->has_uuid, range->uuid);
         range->done = true;
     }
     *out = *range;
     pthread_mutex_unlock(lock);
     return out->valid;
+}
+
+/* Read LC_UUID from a mapped Mach-O image header in `task`. */
+bool task_image_uuid(mach_port_t task, uint64_t image_base, bool is_32_bit, uint8_t uuid_out[16])
+{
+    struct mach_header_64 hdr;
+    size_t hdr_size = is_32_bit ? sizeof(struct mach_header) : sizeof(struct mach_header_64);
+    mach_vm_size_t got = 0;
+    if (mach_vm_read_overwrite(task, image_base, hdr_size, (mach_vm_address_t)&hdr, &got) || got != hdr_size) return false;
+    if (is_32_bit ? (hdr.magic != MH_MAGIC) : (hdr.magic != MH_MAGIC_64)) return false;
+    if (hdr.sizeofcmds == 0 || hdr.sizeofcmds > 65536) return false;
+
+    uint8_t *cmds = malloc(hdr.sizeofcmds);
+    if (!cmds) return false;
+    bool found = false;
+    if (mach_vm_read_overwrite(task, image_base + hdr_size, hdr.sizeofcmds, (mach_vm_address_t)cmds, &got) == KERN_SUCCESS
+        && got == hdr.sizeofcmds) {
+        uint32_t offset = 0;
+        for (uint32_t i = 0; i < hdr.ncmds; i++) {
+            if (hdr.sizeofcmds - offset < sizeof(struct load_command)) break;
+            struct load_command lc;
+            memcpy(&lc, cmds + offset, sizeof(lc));
+            if (lc.cmdsize < sizeof(struct load_command) || (lc.cmdsize & 3) != 0 || lc.cmdsize > hdr.sizeofcmds - offset) break;
+            if (lc.cmd == LC_UUID && lc.cmdsize >= sizeof(struct uuid_command)) {
+                struct uuid_command uc;
+                memcpy(&uc, cmds + offset, sizeof(uc));
+                memcpy(uuid_out, uc.uuid, 16);
+                found = true;
+                break;
+            }
+            offset += lc.cmdsize;
+        }
+    }
+    free(cmds);
+    return found;
+}
+
+typedef enum { UUID_MATCH, UUID_MISMATCH, UUID_UNREADABLE } uuid_match_t;
+
+static uuid_match_t mapped_image_matches_uuid(mach_port_t task, uint64_t image_base, bool is_32_bit, const function_range_t *r)
+{
+    if (!r->has_uuid) return UUID_MATCH;
+    uint8_t mapped[16];
+    if (!task_image_uuid(task, image_base, is_32_bit, mapped)) return UUID_UNREADABLE;
+    return memcmp(mapped, r->uuid, 16) == 0 ? UUID_MATCH : UUID_MISMATCH;
 }
 
 /* Where a matching image is loaded in `task` (exact path or suffix match). */
@@ -751,6 +871,7 @@ static pthread_mutex_t idle_ranges_lock = PTHREAD_MUTEX_INITIALIZER;
 static function_range_t service_port_ranges[2];   /* [0] x86_64, [1] i386 */
 static function_range_t mach_msg_trap_ranges[2];  /* [0] x86_64, [1] i386 */
 static bool idle_lookup_logged[2];
+static bool idle_uuid_logged[2];
 
 bool prepare_run_loop_idle_check(mach_port_t task, run_loop_idle_context_t *ctx)
 {
@@ -772,11 +893,27 @@ bool prepare_run_loop_idle_check(mach_port_t task, run_loop_idle_context_t *ctx)
         pthread_mutex_lock(&idle_ranges_lock);
         if (!idle_lookup_logged[cf_32 ? 1 : 0]) {
             idle_lookup_logged[cf_32 ? 1 : 0] = true;
-            syslog(LOG_ERR, "MIP: could not resolve %s for %s; catch-up idle check disabled for this arch",
+            syslog(LOG_ERR, "MIP: could not resolve %s for %s; run-loop idle check unavailable for this arch",
                    !sp_ok ? "___CFRunLoopServiceMachPort" : "_mach_msg_trap",
                    cf_32 ? "i386" : "x86_64");
         }
         pthread_mutex_unlock(&idle_ranges_lock);
+        return false;
+    }
+
+    uuid_match_t cf_uuid = mapped_image_matches_uuid(task, cf_base, cf_32, &service_port);
+    uuid_match_t km_uuid = mapped_image_matches_uuid(task, kernel_base, cf_32, &mach_msg_trap);
+    if (cf_uuid != UUID_MATCH || km_uuid != UUID_MATCH) {
+        if (cf_uuid == UUID_MISMATCH || km_uuid == UUID_MISMATCH) {
+            pthread_mutex_lock(&idle_ranges_lock);
+            if (!idle_uuid_logged[cf_32 ? 1 : 0]) {
+                idle_uuid_logged[cf_32 ? 1 : 0] = true;
+                syslog(LOG_ERR, "MIP: mapped %s LC_UUID does not match on-disk image for %s; refusing run-loop idle check",
+                       cf_uuid == UUID_MISMATCH ? "CoreFoundation" : "libsystem_kernel.dylib",
+                       cf_32 ? "i386" : "x86_64");
+            }
+            pthread_mutex_unlock(&idle_ranges_lock);
+        }
         return false;
     }
 
@@ -853,6 +990,12 @@ bool find_check_in_thread(mach_port_t task, mach_port_t *thread_out, const char 
                                LAUNCHSERVICES_PATH, "__LSApplicationCheckIn",
                                is_32_bit, &r)) {
         *why = "_LSApplicationCheckIn not found in LaunchServices";
+        return false;
+    }
+    uuid_match_t ls_uuid = mapped_image_matches_uuid(task, launchservices, is_32_bit, &r);
+    if (ls_uuid != UUID_MATCH) {
+        *why = ls_uuid == UUID_MISMATCH ? "LaunchServices LC_UUID does not match on-disk image"
+                                        : "LaunchServices header could not be read";
         return false;
     }
 
